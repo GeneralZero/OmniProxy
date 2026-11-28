@@ -1,0 +1,11 @@
+twisted
+pyOpenSSL
+cryptography
+h2>=4.0.0
+hyperframe>=6.0.0
+aioquic>=0.9.0
+dnspython>=2.0.0
+
+# Optional: extra Content-Encoding support for the automatic decoders
+# brotli
+# zstandard

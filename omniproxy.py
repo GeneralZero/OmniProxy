@@ -3,6 +3,7 @@
 from twisted.internet import reactor
 from twisted.internet import ssl as twistedssl
 import forwarder
+import omnidns
 from logger_callbacks import SocketLogger
 
 from cryptography import x509
@@ -10,28 +11,111 @@ from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa, dsa, ec
 from OpenSSL.crypto import load_certificate, dump_certificate, dump_privatekey, load_privatekey, FILETYPE_PEM
+import OpenSSL.SSL
 from OpenSSL.SSL import SSLv23_METHOD, Context
 
-import ssl, argparse, os, re, sys
+import ssl, socket, argparse, os, re, sys, asyncio
 
-#Creating Custom SSLServerContext
+# Import HTTP/2 and HTTP/3 forwarders
+try:
+	import http2_forwarder
+	HTTP2_AVAILABLE = True
+except ImportError:
+	HTTP2_AVAILABLE = False
+
+try:
+	import http3_forwarder
+	HTTP3_AVAILABLE = True
+except ImportError:
+	HTTP3_AVAILABLE = False
+
+def server_protocol_for(connection):
+	"""The proxy protocol object (SSLProxyServer / HTTP2ProxyServer) behind an
+	OpenSSL connection. Twisted stores its TLS wrapper as the connection's app
+	data, so this is per-connection (unlike state stashed on a shared Context)."""
+	tls = connection.get_app_data()
+	return getattr(tls, "wrappedProtocol", None)
+
+
+# (host, port, offered protocols) -> protocol the real upstream selects (or None)
+_UPSTREAM_ALPN_CACHE = {}
+
+def probe_upstream_alpn(host, port, offered):
+	"""Ask the real upstream which of the client's ALPN protocols it would pick.
+
+	Lets the proxy give the client exactly what the upstream will speak, so the
+	raw relay carries the same protocol on both sides. Failures aren't cached."""
+	key = (host, port, tuple(offered))
+	if key in _UPSTREAM_ALPN_CACHE:
+		return _UPSTREAM_ALPN_CACHE[key]
+	names = []
+	for p in offered:
+		try:
+			names.append(p.decode("ascii"))
+		except UnicodeDecodeError:
+			pass  # Python's ssl module only takes ASCII protocol names
+	if not names:
+		return None
+	ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+	ctx.check_hostname = False
+	ctx.verify_mode = ssl.CERT_NONE
+	ctx.set_alpn_protocols(names)
+	try:
+		upstream_ip = omnidns.resolve(host)
+		with socket.create_connection((upstream_ip, port), timeout=5) as raw:
+			with ctx.wrap_socket(raw, server_hostname=host) as tls:
+				chosen = tls.selected_alpn_protocol()
+	except Exception as e:
+		print("ALPN probe of {}:{} failed: {}".format(host, port, e))
+		return None
+	selected = chosen.encode("ascii") if chosen else None
+	_UPSTREAM_ALPN_CACHE[key] = selected
+	return selected
+
+
+#Creating Custom SSLServerContext with ALPN support
 class SNISSLServerContext(twistedssl.DefaultOpenSSLContextFactory):
-	def __init__(self, CA,  default_server, default_port, privateKeyFileName, certificateFileName, sslmethod=SSLv23_METHOD):
+	def __init__(self, CA,  default_server, default_port, privateKeyFileName, certificateFileName, sslmethod=SSLv23_METHOD, enable_alpn=True, alpn_protocols=None):
 		self.default_version = sslmethod
+		# alpn_protocols=None: mirror the upstream (pick whatever the real server
+		# picks from the client's list), so the raw relay keeps the protocol the
+		# client came in with. A tuple: a fixed list in preference order, for
+		# forwarders that only speak those protocols (e.g. --http2 -> (b'h2',)).
+		self.alpn_protocols = tuple(alpn_protocols) if alpn_protocols is not None else None
 		self.default_server = default_server
 		self.default_port = default_port
 		self.CA = CA
+		self.enable_alpn = enable_alpn
 
 		return super().__init__(privateKeyFileName, certificateFileName, sslmethod)
 
 	def cacheContext(self):
 		return super().cacheContext()
 
-	def SNICallback(self, connection):
-		prev_context = connection.get_context()
+	def ALPNCallback(self, connection, protocols):
+		"""
+		ALPN callback: choose the protocol for the client side of the connection.
+		"""
+		if self.alpn_protocols is not None:
+			selected = next((p for p in self.alpn_protocols if p in protocols), None)
+		else:
+			host, port = getattr(connection.get_context(), "new_host", (self.default_server, self.default_port))
+			selected = probe_upstream_alpn(host, port, protocols)
 
+		# Never select a protocol the client did not offer
+		if selected is None or selected not in protocols:
+			return OpenSSL.SSL.NO_OVERLAPPING_PROTOCOLS
+
+		# Tell the forwarder, so the upstream connection offers the same
+		# protocol and the decoders know what they're looking at.
+		server_object = server_protocol_for(connection)
+		if server_object is not None:
+			server_object.alpn_protocol = selected.decode("ascii", "replace")
+		return selected
+
+	def SNICallback(self, connection):
 		#Stop Producing Data untill connection is made
-		server_object = prev_context._server_context
+		server_object = server_protocol_for(connection)
 		server_object.transport.pauseProducing()
 
 		#Get Host from SNI
@@ -50,6 +134,11 @@ class SNISSLServerContext(twistedssl.DefaultOpenSSLContextFactory):
 		new_context.new_host = (host, self.default_port)
 		new_context.use_privatekey(load_privatekey(FILETYPE_PEM, open(ssl_certs["keyfile"]).read()))
 		new_context.use_certificate(load_certificate(FILETYPE_PEM, open(ssl_certs["certfile"]).read()))
+
+		# Set ALPN callback for automatic protocol detection
+		if self.enable_alpn:
+			new_context.set_alpn_select_callback(self.ALPNCallback)
+
 		connection.set_context(new_context)
 
 		#Call Proxy Server to finish setting up the Connection
@@ -57,8 +146,17 @@ class SNISSLServerContext(twistedssl.DefaultOpenSSLContextFactory):
 
 
 	def getContext(self):
-		self._context.set_tlsext_servername_callback(self.SNICallback)
-		#self._context.set_keylog_callback(self.SNICallback)
+		# Register callbacks only once: pyOpenSSL refuses to mutate a Context
+		# after it has been used for a connection, which broke every TLS
+		# connection after the first one.
+		if not getattr(self, '_callbacks_set', False):
+			self._context.set_tlsext_servername_callback(self.SNICallback)
+
+			# Set ALPN callback for automatic HTTP/2 detection
+			if self.enable_alpn:
+				self._context.set_alpn_select_callback(self.ALPNCallback)
+			self._callbacks_set = True
+
 		return self._context
 
 
@@ -207,7 +305,10 @@ class CertificateAuthority(object):
 	def get_certificate_from_server(self, remote_server):
 		print("Getting Server Certificate from {}:{}".format(remote_server["server"], remote_server["port"]))
 		try:
-			with ssl.create_connection((remote_server["server"], remote_server["port"])) as conn:
+			# Resolve via the trusted resolver, but keep the hostname for SNI so
+			# the real server returns the certificate we want to clone.
+			upstream_ip = omnidns.resolve(remote_server["server"])
+			with ssl.create_connection((upstream_ip, remote_server["port"])) as conn:
 				context = ssl.SSLContext(ssl.PROTOCOL_TLS)
 				sock = context.wrap_socket(conn, server_hostname=remote_server["server"])
 				certificate = ssl.DER_cert_to_PEM_cert(sock.getpeercert(True))
@@ -230,9 +331,15 @@ if __name__ == '__main__':
 					help="Specify the listen address (default is 0.0.0.0)")
 	p.add_argument("--tcp", "-t", action='store_true')
 	p.add_argument("--udp", "-u", action='store_true')
-	p.add_argument("--cafile","-c",	metavar="<certificate-file>") 
+	p.add_argument("--http2", action='store_true', help="Enable HTTP/2 proxy mode")
+	p.add_argument("--http3", action='store_true', help="Enable HTTP/3 (QUIC) proxy mode")
+	p.add_argument("--cafile","-c",	metavar="<certificate-file>")
+	p.add_argument("--upstream-cafile", metavar="<certificate-file>", default=None,
+		help="CA bundle used to verify upstream servers in --http3 mode (default: system trust store)")
 	p.add_argument("--log-folder", default="logs")
 	p.add_argument("--quiet", "-q", action='store_true')
+	p.add_argument("--no-decode", action='store_true', help="Disable automatic HTTP/2, HTTP/3, QUIC and body decoders")
+	p.add_argument("--dns", default="1.1.1.1", help="Resolver for upstream hostnames (default 1.1.1.1; use 'system' for the OS resolver). Avoids connecting back to the proxy when the host's own DNS is redirected.")
 
 	args = p.parse_args()
 
@@ -255,14 +362,22 @@ if __name__ == '__main__':
 	else:
 		proxy_server = {"server": proxy[0] ,"port": 443}
 
+	#Configure the upstream resolver (defaults to 1.1.1.1)
+	omnidns.set_nameservers([n.strip() for n in args.dns.split(',') if n.strip()])
+
 	#Set Logger Functions
-	logger = SocketLogger(args.log_folder, not args.quiet)
+	logger = SocketLogger(args.log_folder, not args.quiet, decode=not args.no_decode)
+	if HTTP2_AVAILABLE:
+		http2_forwarder.setMessageCallback(logger.on_http_message)
+	if HTTP3_AVAILABLE:
+		http3_forwarder.setMessageCallback(logger.on_http_message)
 	forwarder.setClientReceiveCallback(logger.on_server2client_done_read)
 	forwarder.setServerReceiveCallback(logger.on_client2server_done_read)
 	forwarder.setClientStartCallback(logger.on_client2server_new_connection)
 	forwarder.setServerStartCallback(logger.on_server2client_new_connection)
 	forwarder.setClientCloseCallback(logger.on_client2server_close_connection)
 	forwarder.setServerCloseCallback(logger.on_server2client_close_connection)
+	forwarder.setUDPCloseCallback(lambda server, client: logger.flush_decoder(client))
 
 
 	#Switch on the specific TCP, UDP, SSL Server
@@ -273,10 +388,71 @@ if __name__ == '__main__':
 		print("TCP {}:{} -> {}:{}".format(args.listen_address, args.local_port, remote_server["server"], remote_server["port"]))
 
 	elif args.udp:
-		#Start USP Proxy Server
+		#Start UDP Proxy Server
 		forwarder.udpToUDP(args.listen_address, args.local_port, remote_server["server"], remote_server["port"])
 
 		print("UDP {}:{} -> {}:{}".format(args.listen_address, args.local_port, remote_server["server"], remote_server["port"]))
+
+	elif args.http2:
+		# Start HTTP/2 Proxy Server
+		if not HTTP2_AVAILABLE:
+			raise Exception("HTTP/2 support not available. Install with: pip install h2 hyperframe")
+
+		if not args.cafile:
+			raise Exception("CA File Required for HTTP/2")
+
+		#Get CA File to sign new Certificates
+		CA = CertificateAuthority(args.cafile)
+
+		#Get the default endpoint Certificate
+		ssl_certs = CA.clone_certificate(remote_server)
+
+		#Create a Custom SSL Context to clone Certificates and resign them
+		serverContextFactory = SNISSLServerContext(CA, remote_server["server"], remote_server["port"], ssl_certs["keyfile"], ssl_certs["certfile"], alpn_protocols=(b'h2',))
+
+		# HTTP/2 requires ALPN negotiation
+		http2_forwarder.http2ToHTTP2(args.listen_address, args.local_port, remote_server["server"], remote_server["port"], CA, serverContextFactory)
+
+		print("HTTP/2 {}:{} -> {}:{}".format(args.listen_address, args.local_port, remote_server["server"], remote_server["port"]))
+
+	elif args.http3:
+		# Start HTTP/3 (QUIC) Proxy Server
+		if not HTTP3_AVAILABLE:
+			raise Exception("HTTP/3 support not available. Install with: pip install aioquic")
+
+		if not args.cafile:
+			raise Exception("CA File Required for HTTP/3")
+
+		#Get CA File to sign new Certificates
+		CA = CertificateAuthority(args.cafile)
+
+		#Get the default endpoint Certificate (used when the ClientHello has no SNI)
+		ssl_certs = CA.clone_certificate(remote_server)
+
+		#Clone a certificate per SNI hostname the client requests
+		def http3_cert_resolver(server_name, _CA=CA, _port=remote_server["port"]):
+			try:
+				certs = _CA.clone_certificate({"server": server_name, "port": _port})
+				return (certs["certfile"], certs["keyfile"])
+			except Exception as e:
+				print("HTTP/3 cert clone failed for {}: {}".format(server_name, e))
+				return None
+		http3_forwarder.set_cert_resolver(http3_cert_resolver)
+
+		print("HTTP/3 (QUIC) {}:{} -> {}:{}".format(args.listen_address, args.local_port, remote_server["server"], remote_server["port"]))
+
+		# HTTP/3 uses asyncio, not Twisted reactor
+		asyncio.run(http3_forwarder.http3ToHTTP3(
+			args.listen_address,
+			args.local_port,
+			remote_server["server"],
+			remote_server["port"],
+			ssl_certs["certfile"],
+			ssl_certs["keyfile"],
+			# Trust store for verifying the *real* upstream. Never the MITM CA:
+			# real servers aren't signed by it. None = system/certifi defaults.
+			args.upstream_cafile
+		))
 
 	else:
 		# If using SSL Proxy a CA Certificate is Required
@@ -285,16 +461,20 @@ if __name__ == '__main__':
 
 		#Get CA File to sign new Certificates
 		CA = CertificateAuthority(args.cafile)
-		
+
 		#Get get the default endpoint Certificate
 		ssl_certs = CA.clone_certificate(remote_server)
 
 		#Create a Custom SSL Context to clone Certificates and resign them
-		serverContextFactory = SNISSLServerContext(CA, remote_server["server"], remote_server["port"], ssl_certs["keyfile"], ssl_certs["certfile"])
+		# ALPN mirrors the upstream: the client gets whatever protocol the real
+		# server would pick, and the upstream connection offers that same protocol.
+		serverContextFactory = SNISSLServerContext(CA, remote_server["server"], remote_server["port"], ssl_certs["keyfile"], ssl_certs["certfile"], enable_alpn=True)
 
-		
+
 		forwarder.sslToSSL(args.listen_address, args.local_port, remote_server["server"], remote_server["port"], CA, serverContextFactory)
 
-		print("TCP[SSL] {}:{} -> {}:{}".format(args.listen_address, args.local_port, remote_server["server"], remote_server["port"]))
+		print("TCP[SSL with ALPN] {}:{} -> {}:{} (ALPN passed through: h2, http/1.1, ... as negotiated)".format(args.listen_address, args.local_port, remote_server["server"], remote_server["port"]))
 
-	reactor.run()
+	# Only run reactor for non-HTTP/3 modes (HTTP/3 uses asyncio)
+	if not args.http3:
+		reactor.run()

@@ -2,12 +2,25 @@ from twisted.internet import reactor
 from twisted.internet import ssl
 from twisted.protocols import portforward
 from twisted.internet import task
+from twisted.internet import threads
 
 from twisted.internet import protocol
 from twisted.python import log
 import sys, time
+import omnidns
 
 #log.startLogging(sys.stdout)
+
+class ALPNClientContextFactory(ssl.ClientContextFactory):
+	"""Upstream TLS context that offers exactly the given ALPN protocols."""
+
+	def __init__(self, protocols):
+		self.protocols = [p.encode("ascii") if isinstance(p, str) else p for p in protocols]
+
+	def getContext(self):
+		ctx = ssl.ClientContextFactory.getContext(self)
+		ctx.set_alpn_protos(self.protocols)
+		return ctx
 
 ##Foward data from Proxy to => Remote Server
 class SSLProxyClient(protocol.Protocol):
@@ -18,13 +31,27 @@ class SSLProxyClient(protocol.Protocol):
 		#log.msg("SSLProxyClient.connectionMade")
 		self.server.setClient(self)
 		self.client = self
-		
+
+		# Upstream should have agreed on the protocol the client negotiated;
+		# if not, the relay still works byte-for-byte but say so.
+		wanted = getattr(self.server, 'alpn_protocol', None)
+		if wanted is not None:
+			try:
+				got = self.transport.negotiatedProtocol
+			except Exception:
+				got = None
+			if got is not None and got.decode('ascii', 'replace') != wanted:
+				log.msg("Upstream ALPN {!r} differs from client's {!r}".format(got, wanted))
+
 		self.transport.registerProducer(self.server.transport, True)
 		self.server.transport.unregisterProducer()
 		self.server.transport.registerProducer(self.transport, True)
 
 		# We're connected, everybody can read to their hearts content.
 		self.server.transport.resumeProducing()
+
+		# Deliver anything the client sent before the upstream connection was up
+		self.server.flushPending()
 
 	def dataReceived(self, data):
 		#log.msg("SSLProxyClient.dataReceived:")
@@ -65,22 +92,30 @@ class SSLProxyClientFactory(protocol.ClientFactory):
 		#log.msg("SSLProxyClientFactory.clientConnectionFailed")
 		self.server.transport.loseConnection()
 
-#Proxy Server Class
+#Proxy Server Class with ALPN support
 class SSLProxyServer(protocol.Protocol):
 	clientProtocolFactory = SSLProxyClientFactory
 	reactor = None
 	noisy = False
 
+	def __init__(self):
+		self.pending = []
+		self.alpn_protocol = None  # set by the ALPN callback during the handshake
+
+	def upstreamReady(self):
+		client = getattr(self, 'client', None)
+		return client is not None and client.transport is not None
+
+	def flushPending(self):
+		"""Replay data buffered before the upstream connection was established."""
+		pending, self.pending = self.pending, []
+		for data in pending:
+			self.dataReceived(data)
+
 	def connectionMade(self):
 		#log.msg("SSLProxyServer.connectionMade")
 		self.server = self
 		self.client = None
-
-		#Get Current SSL Context
-		ssl_context = self.transport._tlsConnection.get_context()
-
-		#Hack to get SNI to do two functions in diffrent classes
-		ssl_context._server_context = self
 
 		#self.transport.pauseProducing()
 
@@ -91,18 +126,43 @@ class SSLProxyServer(protocol.Protocol):
 		if self.reactor is None:
 			self.reactor = reactor
 
-		self.reactor.connectSSL(self.dst_host, self.dst_port, self.clientProtocolFactory(self), self.factory.clientContextFactory)
-		#print(self.client)
+		# Resolve the upstream through the trusted resolver so a redirected host
+		# resolver cannot make the proxy connect back to itself. The lookup runs
+		# off the reactor thread; client data is buffered until upstream is up.
+		d = threads.deferToThread(omnidns.resolve, self.dst_host)
+		d.addCallbacks(self._connectUpstream, self._resolveFailed)
+		d.addErrback(self._upstreamError)
+
+	def _upstreamError(self, failure):
+		log.err(failure, "Upstream connect to {}:{} failed".format(self.dst_host, self.dst_port))
+		self.transport.loseConnection()
+
+	def _connectUpstream(self, upstream_ip):
+		if not self.transport or getattr(self.transport, 'disconnected', False):
+			return
+		# Runs after the handshake's ALPN callback, so offer the upstream the
+		# same protocol the client negotiated (none if the client sent none).
+		if self.alpn_protocol:
+			contextFactory = ALPNClientContextFactory([self.alpn_protocol])
+		else:
+			contextFactory = self.factory.clientContextFactory
+		self.reactor.connectSSL(upstream_ip, self.dst_port, self.clientProtocolFactory(self), contextFactory)
+
+	def _resolveFailed(self, failure):
+		log.msg("Upstream DNS resolution failed for {}: {}".format(self.dst_host, failure.getErrorMessage()))
+		self.transport.loseConnection()
 
 
 	#Client -> Proxy
 	def dataReceived(self, data):
 		#log.msg("SSLProxyServer.dataReceived: {}".format(data))
+		# Forward raw data: both sides negotiated the same ALPN protocol
 		if self.client is not None:
 			self.client.transport.write(data)
 
 	def connectionLost(self, reason):
 		#log.msg("SSLProxyServer.connectionLost")
+		self.pending = []
 		if self.client is not None:
 			self.client.transport.loseConnection()
 			self.client = None
@@ -131,9 +191,15 @@ class SSLProxyFactory(protocol.Factory):
 
 class UDPProxyClient(protocol.DatagramProtocol):
 	noisy = False
+	idle_timeout = 120  # seconds without traffic before the flow is torn down
+	close_callback = None  # set by setUDPCloseCallback(); called as callback(server, client)
+
 	def __init__(self, server, src_host, src_port, dst_host, dst_port):
 		self.server = server
 		self.client = self
+		self.port = None
+		self.idle_call = None
+		self.socket_key = "{}:{}".format(src_host, src_port)
 
 		self.server_srchost = src_host
 		self.server_srcport = src_port
@@ -146,8 +212,28 @@ class UDPProxyClient(protocol.DatagramProtocol):
 		#Received From Destination Server
 		#Sending back to origional Client
 		self.server.transport.write(data, (self.server_srchost, self.server_srcport))
-		self.server.removeRoute("".format(self.server_srchost, self.server_srcport))
-		self.transport.loseConnection()
+		self.touch()
+
+	def touch(self):
+		"""Reset the idle timer; the flow stays open while traffic keeps flowing."""
+		if self.idle_call is not None and self.idle_call.active():
+			self.idle_call.reset(self.idle_timeout)
+		else:
+			self.idle_call = reactor.callLater(self.idle_timeout, self.expire)
+
+	def expire(self):
+		self.idle_call = None
+		self.server.removeRoute(self.socket_key)
+		if self.port is not None:
+			self.port.stopListening()
+			self.port = None
+		# UDP has no connectionLost, so tell the logger the flow is over
+		# (flushes and releases its decoder state).
+		if UDPProxyClient.close_callback is not None:
+			try:
+				UDPProxyClient.close_callback(self.server, self)
+			except Exception as e:
+				log.msg("UDP close callback failed: {}".format(e))
 
 
 class UDPProxyServer(protocol.DatagramProtocol):
@@ -179,11 +265,13 @@ class UDPProxyServer(protocol.DatagramProtocol):
 			self.route_table[socket_key] = proxyclient
 			#self.route_table[socket_key]
 			proxy_socket = reactor.listenUDP(0, proxyclient)
+			proxyclient.port = proxy_socket
 			proxyclient.srchost = proxy_socket.getHost().host
 			proxyclient.srcport = proxy_socket.getHost().port
 
-
-		self.route_table[socket_key].transport.write(data, (self.client_dsthost, self.client_dstport))
+		proxyclient = self.route_table[socket_key]
+		proxyclient.transport.write(data, (self.client_dsthost, self.client_dstport))
+		proxyclient.touch()
 
 
 #Creating inital Proxyies
@@ -221,11 +309,12 @@ def setTCPServerReceiveCallback(callback):
 
 def setSSLServerReceiveCallback(callback):
 	def server_ssl_dataReceived(self, data):
-		if self.client is None:
-			time.sleep(0.1)
-		else:
-			data = callback(self, data)
-			SSLProxyServer._dataReceived(self, data)
+		# Upstream not connected yet: buffer instead of dropping, replayed by flushPending()
+		if not self.upstreamReady():
+			self.pending.append(data)
+			return
+		data = callback(self, data)
+		SSLProxyServer._dataReceived(self, data)
 
 	SSLProxyServer._dataReceived = SSLProxyServer.dataReceived
 	SSLProxyServer.dataReceived = server_ssl_dataReceived
@@ -344,6 +433,10 @@ def setSSLServerCloseCallback(callback):
 
 	SSLProxyServer._connectionLost = SSLProxyServer.connectionLost
 	SSLProxyServer.connectionLost = server_ssl_connectionLost
+
+def setUDPCloseCallback(callback):
+	"""callback(server, client) runs when an idle UDP flow is torn down."""
+	UDPProxyClient.close_callback = staticmethod(callback)
 
 def setServerCloseCallback(callback):
 	setSSLServerCloseCallback(callback)

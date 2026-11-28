@@ -1,15 +1,19 @@
 # OmniProxy
-A TCP, UDP and SSL Proxy supporting SNI.
+A TCP, UDP, SSL, HTTP/2, and HTTP/3 Proxy supporting SNI and modern protocols.
 
 ## Installing
 
 ```bash
->>> pip install pyOpenSSL
->>> pip install twisted
->>> pip install cryptography
+# Install core dependencies
+>>> pip install -r requirements.txt
+
+# Or install manually:
+>>> pip install pyOpenSSL twisted cryptography h2 hyperframe aioquic
+
 >>> ./omniproxy.py -h
 usage: omniproxy.py [-h] [--local-port <port>] --destination <destination> [--listen-address <listen-address>]
-                    [--tcp] [--udp] [--cafile <certificate-file>] [--log-folder LOG_FOLDER] [--quiet]
+                    [--tcp] [--udp] [--http2] [--http3] [--cafile <certificate-file>]
+                    [--log-folder LOG_FOLDER] [--quiet]
 
 Modular Intercept Proxy
 
@@ -21,9 +25,14 @@ optional arguments:
                         Server Destination example www.google.com:80
   --listen-address <listen-address>, -l <listen-address>
                         Specify the listen address (default is 0.0.0.0)
-  --tcp, -t
-  --udp, -u
+  --tcp, -t             Enable TCP proxy mode
+  --udp, -u             Enable UDP proxy mode
+  --http2               Enable HTTP/2 proxy mode
+  --http3               Enable HTTP/3 (QUIC) proxy mode
   --cafile <certificate-file>, -c <certificate-file>
+  --upstream-cafile <certificate-file>
+                        CA bundle used to verify upstream servers in --http3 mode
+                        (default: system trust store)
   --log-folder LOG_FOLDER
   --quiet, -q
 ```
@@ -37,22 +46,35 @@ optional arguments:
 3. Use the **./burp2omni.sh** script
   - This Converts both the Private Key and Certifate from the binary DER format to the base64 PEM format. Then merges them into a single file.
 
-## SNI Proxy
+## SNI Proxy with Automatic Protocol Detection
 
-When the Proxy recieves a SSL Connection. The first packet the of the **Client Hello Packet** contains the destination server. Using this information we can block anymore data transfer and query the Destination Server for their Certificate.
+When the Proxy receives an SSL Connection, the first packet (the **Client Hello Packet**) contains the destination server. Using this information we can block any more data transfer and query the Destination Server for their Certificate.
 
-Once the Server has the paramaters for that certificate you can generate a new key certificate pair and sign it with a CA Cert. 
+Once the Server has the parameters for that certificate you can generate a new key certificate pair and sign it with a CA Cert.
 
-TLDR: This proxy waits until the connection tells the proxy where the origional destination is. Then it clones that servers Certificate and continues negotating the connection. 
+TLDR: This proxy waits until the connection tells the proxy where the original destination is. Then it clones that server's Certificate and continues negotiating the connection.
 
-This makes it possoble to have a single proxy on a single port and foward it to many destinations. 
+This makes it possible to have a single proxy on a single port and forward it to many destinations.
 
-**SNI Proxy Example:**
+### ALPN Pass-Through
+
+In the default SSL mode, the protocol the client comes in with is the protocol that goes out to the server. During the TLS handshake the proxy:
+
+1. Reads the protocols the client offers via ALPN (Application-Layer Protocol Negotiation), such as `h2` or `http/1.1`
+2. Asks the real destination server which of those it would pick (cached per host, port and offered list)
+3. Selects that same protocol for the client
+4. Opens the upstream connection offering only that protocol, then relays the bytes unchanged
+
+So HTTP/2 stays HTTP/2, HTTP/1.1 stays HTTP/1.1, and any other ALPN protocol is passed through as-is. A client that sends no ALPN gets an upstream connection without ALPN. The automatic decoders use the negotiated protocol to decode the traffic (for example, HTTP/2 frames).
+
+Use `--http2` instead when you want the proxy to terminate HTTP/2 itself and handle each request and stream.
+
+**SNI Proxy Example (with automatic HTTP/2 detection):**
 ```bash
-[gen0@gen0-test OmniProxy]$ sudo ./omniproxy.py -c ca.pem   --local-port 443 -d example.com:443
+[gen0@gen0-test OmniProxy]$ sudo ./omniproxy.py -c ca.pem --local-port 443 -d example.com:443
 Getting Server Certificate from example.com:443
 Cert already exists common_name=www.example.org
-TCP[SSL] 0.0.0.0:443 -> example.com:443
+TCP[SSL with ALPN] 0.0.0.0:443 -> example.com:443 (ALPN passed through: h2, http/1.1, ... as negotiated)
 #0: New Connection to destination <forwarder.SSLProxyServer object at 0x7f080ea639a0>
 Getting Server Certificate from example.com:443
 Cert already exists common_name=www.example.org
@@ -229,6 +251,107 @@ UDP 0.0.0.0:2222 -> 1.1.1.1:53
 00000020  00 01 00 00 00 74 00 04  ac d9 09 ee 00 00 29 04 |.....t........).|
 00000030  d0 00 00 00 00 00 00                             |.......         |
 ```
+
+## HTTP/2 Proxy
+
+HTTP/2 is a binary protocol that runs over TLS and provides features like multiplexing, header compression, and server push. The HTTP/2 proxy supports SNI and can intercept HTTP/2 traffic.
+
+**HTTP/2 Pass-Through (Recommended):**
+
+By default, the SSL proxy passes HTTP/2 through when both the client and the server support it (see ALPN Pass-Through above), and the decoders show the HTTP/2 frames. Just run the standard SSL proxy command:
+
+```bash
+[gen0@gen0-test OmniProxy]$ sudo ./omniproxy.py -c ca.pem --local-port 443 -d www.example.com:443
+Getting Server Certificate from www.example.com:443
+Cert already exists common_name=www.example.org
+TCP[SSL with ALPN] 0.0.0.0:443 -> www.example.com:443 (ALPN passed through: h2, http/1.1, ... as negotiated)
+# When an HTTP/2 client connects, the decoded output shows:
+[auto] detected http2
+```
+
+**Explicit HTTP/2 Mode (Optional):**
+
+You can also force HTTP/2 mode with the `--http2` flag:
+
+```bash
+[gen0@gen0-test OmniProxy]$ sudo ./omniproxy.py -c ca.pem --local-port 443 --http2 -d www.example.com:443
+Getting Server Certificate from www.example.com:443
+Cert already exists common_name=www.example.org
+HTTP/2 0.0.0.0:443 -> www.example.com:443
+#0: New Connection to destination <http2_forwarder.HTTP2ProxyServer object at 0x7f080ea639a0>
+#0: New Connection on local server <http2_forwarder.HTTP2ProxyClient object at 0x7f080ea79460>
+```
+
+**Key Features:**
+- Binary framing for improved efficiency
+- Multiplexing multiple requests over a single connection
+- Header compression using HPACK
+- Server push support (if enabled by remote server)
+- Full SNI support for certificate cloning
+- **Automatic detection via ALPN** (no manual configuration needed!)
+
+**Request forwarding:** the HTTP/2 proxy terminates the client connection and opens
+its own HTTP/2 connection upstream, relaying full requests (headers, body, stream
+end, and resets) and responses in both directions. Request bodies are forwarded
+with flow control, and requests that arrive before the upstream connection is
+established are buffered and replayed once it connects. The upstream host comes
+from the client's SNI, falling back to `--destination` when there is no SNI.
+
+## HTTP/3 (QUIC) Proxy
+
+HTTP/3 uses the QUIC protocol which runs over UDP and has built-in encryption. QUIC provides improved performance, especially on unreliable networks, with features like 0-RTT connection establishment and improved loss recovery.
+
+**HTTP/3 Proxy Example:**
+```bash
+[gen0@gen0-test OmniProxy]$ sudo ./omniproxy.py -c ca.pem --local-port 443 --http3 -d www.example.com:443
+Getting Server Certificate from www.example.com:443
+Cert already exists common_name=www.example.org
+HTTP/3 (QUIC) 0.0.0.0:443 -> www.example.com:443
+```
+
+**Key Features:**
+- UDP-based transport with built-in encryption (TLS 1.3)
+- 0-RTT connection establishment for faster reconnections
+- Improved congestion control and loss recovery
+- Connection migration support (survives IP address changes)
+- Eliminates head-of-line blocking at the transport layer
+
+**Request forwarding:** like HTTP/2, the HTTP/3 proxy terminates the client's QUIC
+connection and opens its own QUIC/HTTP3 connection upstream, relaying full requests
+(headers, body, stream end) and responses. A certificate is cloned per SNI
+hostname the client requests, so a single listener can front many hosts. The
+upstream host is taken from the SNI, falling back to `--destination` when the
+ClientHello carries no SNI.
+
+**Note:**
+- HTTP/3 support requires the `aioquic` library
+- The protocol uses a different event loop (asyncio) compared to HTTP/1.1, HTTP/2, TCP, and UDP modes which use Twisted's reactor
+- HTTP/3 runs over UDP (QUIC protocol), so it requires a separate listener and cannot be auto-detected on the same port as HTTP/1.1 and HTTP/2
+- You must explicitly use the `--http3` flag to enable HTTP/3 mode
+- **DNS:** the upstream SNI hostname is resolved by the proxy itself. To avoid
+  connecting back to the proxy when the host's own resolver is redirected (the
+  same poisoning often used to steer clients), upstream lookups go through a
+  trusted resolver, **1.1.1.1 by default**. Change it with `--dns` (e.g.
+  `--dns 8.8.8.8`, a comma-separated list, or `--dns system` to use the OS
+  resolver). IP literals and `--destination` given as an address are used as-is.
+
+## Automatic Decoders
+
+Every mode detects the protocol on each connection and prints a decoded view after the raw dump (`[decoded]`). With `--log-folder`, the decoded view is also appended to `decoded.log` in each connection's folder. Use `--no-decode` to turn this off.
+
+**TCP / TLS (decrypted in SSL mode):**
+- **HTTP/1.x**: requests and responses, including chunked, pipelined and close-delimited bodies. `CONNECT` tunnels are followed and the inner protocol is re-detected.
+- **WebSocket**: followed automatically after the `101` upgrade. Client frames are unmasked, fragmented messages are reassembled and `permessage-deflate` is decompressed. JSON is pretty-printed, and MQTT-over-WebSocket is decoded as MQTT.
+- **HTTP/2**: frames and HPACK headers, with bodies reassembled per stream. Works over ALPN `h2`, prior-knowledge `h2c` and `Upgrade: h2c`.
+- **TLS on plain TCP** (including after STARTTLS, PostgreSQL SSLRequest or MySQL SSLRequest): ClientHello and ServerHello (SNI, ALPN, ciphers, versions, extensions). For TLS 1.2 the certificate chain is shown too (subject, issuer, SANs).
+- **Redis** (RESP2/RESP3), **MQTT** 3.1/3.1.1/5 (credentials and payloads), **PostgreSQL** (startup, auth, queries, rows, errors), **MySQL/MariaDB** (greeting, login, queries, result sets, errors), and **DNS over TCP**.
+
+**UDP:**
+- **QUIC**: packet headers. Initial packets are decrypted to show the TLS ClientHello and ServerHello.
+- **DNS / mDNS / LLMNR**: on standard ports, or anywhere a packet parses cleanly as DNS.
+- **WebRTC-style flows**: STUN/TURN (including XOR-MAPPED-ADDRESS), TURN ChannelData, DTLS handshakes, and RTP/RTCP headers (RTP is sampled).
+
+**Bodies (all HTTP versions, WebSocket, MQTT):** gzip, deflate, br and zstd are decompressed (br and zstd need the optional `brotli` / `zstandard` packages). JSON, form data, gRPC, protobuf (decoded without a schema) and `application/dns-message` (DNS over HTTPS) are decoded.
 
 ## Customizing the Data sent and recieved
 
